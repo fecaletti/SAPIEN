@@ -5,8 +5,17 @@
 #include <stddef.h>
 #include <stdint.h>
 
+typedef enum {
+    HCSR04_OK = 0,
+    HCSR04_ERR_STUCK_HIGH,
+    HCSR04_ERR_NO_RISE,
+    HCSR04_ERR_NO_FALL,
+    HCSR04_ERR_OUT_OF_RANGE,
+} hcsr04_err_t;
+
 typedef struct {
     bool valid;
+    hcsr04_err_t err;
     int64_t echo_us;
     float dist_cm;
     float height_cm;
@@ -15,6 +24,8 @@ typedef struct {
 typedef struct {
     uint32_t valid_count;
     uint32_t total_count;
+    hcsr04_err_t last_err;
+    int64_t last_raw_us;
     float dist_mean_cm;
     float dist_median_cm;
     float dist_std_cm;
@@ -24,9 +35,25 @@ typedef struct {
 
 typedef enum {
     CAL_MODE_IDLE = 0,
+    CAL_MODE_PROD,
     CAL_MODE_STEP,
     CAL_MODE_SWEEP,
 } cal_mode_t;
+
+typedef struct {
+    float target_height_cm;
+    float kp;
+    float ki;
+    float kd;
+} pid_config_t;
+
+typedef struct {
+    float error_cm;
+    float ff_term;
+    float p_term;
+    float i_term;
+    float d_term;
+} pid_telemetry_t;
 
 typedef struct {
     float duty_pct;
@@ -35,6 +62,8 @@ typedef struct {
     uint32_t sample_period_ms;
     bool streaming;
     cal_mode_t mode;
+    pid_config_t pid;
+    pid_telemetry_t pid_telem;
     hcsr04_sample_t last_sample;
     size_t csv_len;
     bool csv_truncated;
@@ -42,10 +71,28 @@ typedef struct {
 
 void cal_core_init(void);
 
+/* Operating mode control (starts in PROD mode; switch to CAL for manual/step/sweep) */
+bool cal_enter_prod_mode(void);
+bool cal_enter_cal_mode(void);
+cal_mode_t cal_get_mode(void);
+
+/* PID configuration (thread-safe) */
+bool cal_set_target_height_cm(float height_cm);
+float cal_get_target_height_cm(void);
+bool cal_set_pid_gains(float kp, float ki, float kd);
+pid_config_t cal_get_pid_config(void);
+void cal_reset_pid(void);
+
 /* Thread-safe parameter getters/setters */
 void cal_set_duty_pct(float pct);
 float cal_get_duty_pct(void);
 float cal_get_fan_rpm(void);
+
+/* Open-loop PWM <-> distance/height lookup table interpolation */
+float cal_interp_duty_for_dist(float target_dist_cm);
+float cal_interp_duty_for_height(float target_height_cm);
+size_t cal_get_lut_size(void);
+bool cal_get_lut_entry(size_t idx, float *pwm_pct, float *dist_cm);
 
 bool cal_set_tube_height_cm(float height_cm);
 float cal_get_tube_height_cm(void);

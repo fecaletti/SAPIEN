@@ -26,7 +26,8 @@
  */
 #define FAN_TACH_GPIO           GPIO_NUM_33
 #define FAN_TACH_PULSES_PER_REV 2       /* Standard Intel 4-wire fan: 2 PPR */
-#define FAN_TACH_MIN_PULSE_US   1500    /* Glitch filter (>20,000 RPM rejected) */
+#define FAN_TACH_WINDOW_SIZE    9       /* Rolling median window (odd size rejects glitches) */
+#define FAN_TACH_MIN_PULSE_US   3000    /* Glitch filter (>10,000 RPM rejected for 2 PPR) */
 #define FAN_TACH_TIMEOUT_US     500000  /* No pulse for 0.5 s -> 0 RPM */
 
 /* Ultrasonic Distance Sensor (HC-SR04) placed at the top of the acrylic tube
@@ -53,7 +54,15 @@
 /* Distance from sensor face to sphere resting position at bottom of tube (cm).
  * Used to compute sphere height: height_cm = tube_height_cm - dist_cm.
  */
-#define DEFAULT_TUBE_HEIGHT_CM      50.0f
+#define DEFAULT_TUBE_HEIGHT_CM      24.0f
+
+/* Default Production Mode PID Controller Settings */
+#define DEFAULT_TARGET_HEIGHT_CM    12.0f   /* Mid-tube target height (cm) */
+#define DEFAULT_PID_KP              0.80f   /* Proportional gain (% duty / cm) */
+#define DEFAULT_PID_KI              0.25f   /* Integral gain (% duty / (cm*s)) */
+#define DEFAULT_PID_KD              0.15f   /* Derivative gain (% duty * s / cm) */
+#define PID_INTEGRAL_LIMIT          30.0f   /* Anti-windup clamp on I term (% duty) */
+#define PID_DERIV_FILTER_ALPHA      0.30f   /* Low-pass filter on d(height)/dt (0..1) */
 
 #define DEFAULT_SAMPLE_PERIOD_MS    50      /* 20 Hz sampling (safe for HC-SR04 echoes) */
 #define MIN_SAMPLE_PERIOD_MS        25

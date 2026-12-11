@@ -38,9 +38,9 @@ static volatile bool s_echo_waiting = false;
 static volatile int64_t s_echo_rise_us = 0;
 static volatile int64_t s_echo_pulse_us = -1;
 
-/* Tachometer ISR state (rolling window of FAN_TACH_PULSES_PER_REV intervals = 1 rev) */
+/* Tachometer ISR state (rolling median window of pulse intervals) */
 static int64_t s_tach_last_edge_us = 0;
-static int64_t s_tach_intervals_us[FAN_TACH_PULSES_PER_REV];
+static int64_t s_tach_intervals_us[FAN_TACH_WINDOW_SIZE];
 static uint8_t s_tach_idx = 0;
 static uint8_t s_tach_filled = 0;
 
@@ -49,11 +49,21 @@ static float s_tube_height_cm = DEFAULT_TUBE_HEIGHT_CM;
 static uint32_t s_sample_period_ms = DEFAULT_SAMPLE_PERIOD_MS;
 static bool s_streaming = false;
 static volatile bool s_abort_requested = false;
-static cal_mode_t s_mode = CAL_MODE_IDLE;
+static cal_mode_t s_mode = CAL_MODE_PROD;
 static cal_abort_poll_fn_t s_abort_poll_cb = NULL;
+
+static pid_config_t s_pid = {
+    .target_height_cm = DEFAULT_TARGET_HEIGHT_CM,
+    .kp               = DEFAULT_PID_KP,
+    .ki               = DEFAULT_PID_KI,
+    .kd               = DEFAULT_PID_KD,
+};
+static pid_telemetry_t s_pid_telem = {0};
+static volatile bool s_pid_reset_requested = true;
 
 static hcsr04_sample_t s_last_sample = {
     .valid     = false,
+    .err       = HCSR04_ERR_NO_RISE,
     .echo_us   = -1,
     .dist_cm   = -1.0f,
     .height_cm = -1.0f,
@@ -172,7 +182,7 @@ static void hcsr04_init(void)
         .pin_bit_mask = (1ULL << HCSR04_ECHO_GPIO),
         .mode         = GPIO_MODE_INPUT,
         .pull_up_en   = GPIO_PULLUP_DISABLE,
-        .pull_down_en = GPIO_PULLDOWN_ENABLE,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
         .intr_type    = GPIO_INTR_ANYEDGE,
     };
     ESP_ERROR_CHECK(gpio_config(&echo_cfg));
@@ -192,10 +202,15 @@ static void IRAM_ATTR fan_tach_isr(void *arg)
     portENTER_CRITICAL_ISR(&s_tach_spinlock);
     if (s_tach_last_edge_us > 0) {
         int64_t dt = now - s_tach_last_edge_us;
-        if (dt >= FAN_TACH_MIN_PULSE_US) {
+        if (dt > FAN_TACH_TIMEOUT_US) {
+            /* Long gap (e.g., fan restarted): reset stale window */
+            s_tach_idx = 0;
+            s_tach_filled = 0;
+            s_tach_last_edge_us = now;
+        } else if (dt >= FAN_TACH_MIN_PULSE_US) {
             s_tach_intervals_us[s_tach_idx] = dt;
-            s_tach_idx = (uint8_t)((s_tach_idx + 1U) % FAN_TACH_PULSES_PER_REV);
-            if (s_tach_filled < FAN_TACH_PULSES_PER_REV) {
+            s_tach_idx = (uint8_t)((s_tach_idx + 1U) % FAN_TACH_WINDOW_SIZE);
+            if (s_tach_filled < FAN_TACH_WINDOW_SIZE) {
                 s_tach_filled++;
             }
             s_tach_last_edge_us = now;
@@ -224,6 +239,8 @@ static void fan_tach_init(void)
     ESP_ERROR_CHECK(gpio_isr_handler_add(FAN_TACH_GPIO, fan_tach_isr, NULL));
 }
 
+static void pid_control_task(void *arg);
+
 void cal_core_init(void)
 {
     s_state_mutex = xSemaphoreCreateMutex();
@@ -234,13 +251,16 @@ void cal_core_init(void)
     fan_pwm_init();
     fan_tach_init();
     hcsr04_init();
+
+    BaseType_t ok = xTaskCreate(pid_control_task, "prod_pid", 4096, NULL, 6, NULL);
+    configASSERT(ok == pdPASS);
 }
 
 /* ============================================================================
  * Thread-Safe Parameter Accessors
  * ============================================================================ */
 
-void cal_set_duty_pct(float pct)
+static void apply_duty_locked(float pct)
 {
     if (pct < 0.0f) {
         pct = 0.0f;
@@ -255,10 +275,36 @@ void cal_set_duty_pct(float pct)
 
     uint32_t hw_counts = FAN_PWM_INVERT ? (FAN_PWM_MAX_DUTY - counts) : counts;
 
-    xSemaphoreTake(s_state_mutex, portMAX_DELAY);
     ESP_ERROR_CHECK(ledc_set_duty(FAN_PWM_LEDC_MODE, FAN_PWM_CHANNEL, hw_counts));
     ESP_ERROR_CHECK(ledc_update_duty(FAN_PWM_LEDC_MODE, FAN_PWM_CHANNEL));
     s_duty_pct = pct;
+}
+
+void cal_set_duty_pct(float pct)
+{
+    xSemaphoreTake(s_state_mutex, portMAX_DELAY);
+    apply_duty_locked(pct);
+    xSemaphoreGive(s_state_mutex);
+}
+
+static void cal_set_prod_output(float pct, float err_cm, float ff, float p, float i, float d)
+{
+    xSemaphoreTake(s_state_mutex, portMAX_DELAY);
+    if (s_mode == CAL_MODE_PROD) {
+        apply_duty_locked(pct);
+        s_pid_telem.error_cm = err_cm;
+        s_pid_telem.ff_term  = ff;
+        s_pid_telem.p_term   = p;
+        s_pid_telem.i_term   = i;
+        s_pid_telem.d_term   = d;
+    }
+    xSemaphoreGive(s_state_mutex);
+}
+
+static void cal_clear_pid_telem(void)
+{
+    xSemaphoreTake(s_state_mutex, portMAX_DELAY);
+    memset(&s_pid_telem, 0, sizeof(s_pid_telem));
     xSemaphoreGive(s_state_mutex);
 }
 
@@ -274,24 +320,115 @@ float cal_get_fan_rpm(void)
 {
     int64_t now = esp_timer_get_time();
     int64_t last_edge = 0;
-    int64_t rev_us = 0;
+    int64_t samples[FAN_TACH_WINDOW_SIZE];
     uint8_t filled = 0;
 
     portENTER_CRITICAL(&s_tach_spinlock);
     last_edge = s_tach_last_edge_us;
     filled = s_tach_filled;
     for (uint8_t i = 0; i < filled; i++) {
-        rev_us += s_tach_intervals_us[i];
+        samples[i] = s_tach_intervals_us[i];
     }
     portEXIT_CRITICAL(&s_tach_spinlock);
 
-    if (last_edge == 0 || filled == 0 || (now - last_edge) > FAN_TACH_TIMEOUT_US || rev_us <= 0) {
+    if (last_edge == 0 || filled == 0 || (now - last_edge) > FAN_TACH_TIMEOUT_US) {
         return 0.0f;
     }
 
-    /* Scale partial window if fewer than FAN_TACH_PULSES_PER_REV pulses received yet */
-    double full_rev_us = ((double)rev_us * (double)FAN_TACH_PULSES_PER_REV) / (double)filled;
+    /* Insertion sort over the small rolling window to compute median interval */
+    for (uint8_t i = 1; i < filled; i++) {
+        int64_t key = samples[i];
+        int j = (int)i - 1;
+        while (j >= 0 && samples[j] > key) {
+            samples[j + 1] = samples[j];
+            j--;
+        }
+        samples[j + 1] = key;
+    }
+
+    double median_pulse_us = (filled % 2U == 1U)
+                                 ? (double)samples[filled / 2U]
+                                 : 0.5 * (double)(samples[filled / 2U - 1U] + samples[filled / 2U]);
+    if (median_pulse_us <= 0.0) {
+        return 0.0f;
+    }
+
+    double full_rev_us = median_pulse_us * (double)FAN_TACH_PULSES_PER_REV;
     return (float)(60000000.0 / full_rev_us);
+}
+
+/* ============================================================================
+ * PWM <-> Distance Calibration Matrix & Linear Interpolation
+ * ============================================================================ */
+
+/* Matrix rows: { pwm_duty_pct, sensor_dist_cm }, ordered by ascending dist_cm */
+static const float s_pwm_dist_matrix[][2] = {
+    { 100.0f,  5.5f },
+    {  98.0f,  6.0f },
+    {  96.0f,  6.7f },
+    {  94.0f,  7.2f },
+    {  92.0f,  8.2f },
+    {  90.0f,  8.8f },
+    {  88.0f, 10.0f },
+    {  86.0f, 13.0f },
+    {  84.0f, 16.0f },
+    {  82.0f, 17.0f },
+    {  80.0f, 19.2f },
+};
+static const size_t s_pwm_dist_matrix_len =
+    sizeof(s_pwm_dist_matrix) / sizeof(s_pwm_dist_matrix[0]);
+
+float cal_interp_duty_for_dist(float target_dist_cm)
+{
+    if (target_dist_cm <= s_pwm_dist_matrix[0][1]) {
+        return s_pwm_dist_matrix[0][0];
+    }
+    size_t last = s_pwm_dist_matrix_len - 1U;
+    if (target_dist_cm >= s_pwm_dist_matrix[last][1]) {
+        return s_pwm_dist_matrix[last][0];
+    }
+
+    for (size_t i = 0; i < last; i++) {
+        float d0 = s_pwm_dist_matrix[i][1];
+        float d1 = s_pwm_dist_matrix[i + 1U][1];
+        if (target_dist_cm >= d0 && target_dist_cm <= d1) {
+            float p0 = s_pwm_dist_matrix[i][0];
+            float p1 = s_pwm_dist_matrix[i + 1U][0];
+            float span = d1 - d0;
+            if (span <= 0.0f) {
+                return p0;
+            }
+            float t = (target_dist_cm - d0) / span;
+            return p0 + t * (p1 - p0);
+        }
+    }
+
+    return s_pwm_dist_matrix[last][0];
+}
+
+float cal_interp_duty_for_height(float target_height_cm)
+{
+    float target_dist_cm = cal_get_tube_height_cm() - target_height_cm;
+    return cal_interp_duty_for_dist(target_dist_cm);
+}
+
+size_t cal_get_lut_size(void)
+{
+    return s_pwm_dist_matrix_len;
+}
+
+bool cal_get_lut_entry(size_t idx, float *pwm_pct, float *dist_cm)
+{
+    if (idx >= s_pwm_dist_matrix_len) {
+        return false;
+    }
+    if (pwm_pct != NULL) {
+        *pwm_pct = s_pwm_dist_matrix[idx][0];
+    }
+    if (dist_cm != NULL) {
+        *dist_cm = s_pwm_dist_matrix[idx][1];
+    }
+    return true;
 }
 
 bool cal_set_tube_height_cm(float height_cm)
@@ -350,6 +487,87 @@ bool cal_get_streaming(void)
     return val;
 }
 
+bool cal_enter_prod_mode(void)
+{
+    bool ok = false;
+    xSemaphoreTake(s_state_mutex, portMAX_DELAY);
+    if (s_mode == CAL_MODE_IDLE || s_mode == CAL_MODE_PROD) {
+        s_mode = CAL_MODE_PROD;
+        s_pid_reset_requested = true;
+        ok = true;
+    }
+    xSemaphoreGive(s_state_mutex);
+    return ok;
+}
+
+bool cal_enter_cal_mode(void)
+{
+    bool ok = false;
+    xSemaphoreTake(s_state_mutex, portMAX_DELAY);
+    if (s_mode == CAL_MODE_PROD || s_mode == CAL_MODE_IDLE) {
+        s_mode = CAL_MODE_IDLE;
+        ok = true;
+    }
+    xSemaphoreGive(s_state_mutex);
+    return ok;
+}
+
+cal_mode_t cal_get_mode(void)
+{
+    xSemaphoreTake(s_state_mutex, portMAX_DELAY);
+    cal_mode_t m = s_mode;
+    xSemaphoreGive(s_state_mutex);
+    return m;
+}
+
+bool cal_set_target_height_cm(float height_cm)
+{
+    xSemaphoreTake(s_state_mutex, portMAX_DELAY);
+    float tube_h = s_tube_height_cm;
+    if (height_cm < 0.0f || height_cm > tube_h) {
+        xSemaphoreGive(s_state_mutex);
+        return false;
+    }
+    s_pid.target_height_cm = height_cm;
+    xSemaphoreGive(s_state_mutex);
+    return true;
+}
+
+float cal_get_target_height_cm(void)
+{
+    xSemaphoreTake(s_state_mutex, portMAX_DELAY);
+    float val = s_pid.target_height_cm;
+    xSemaphoreGive(s_state_mutex);
+    return val;
+}
+
+bool cal_set_pid_gains(float kp, float ki, float kd)
+{
+    if (kp < 0.0f || ki < 0.0f || kd < 0.0f ||
+        !isfinite(kp) || !isfinite(ki) || !isfinite(kd)) {
+        return false;
+    }
+    xSemaphoreTake(s_state_mutex, portMAX_DELAY);
+    s_pid.kp = kp;
+    s_pid.ki = ki;
+    s_pid.kd = kd;
+    xSemaphoreGive(s_state_mutex);
+    return true;
+}
+
+pid_config_t cal_get_pid_config(void)
+{
+    xSemaphoreTake(s_state_mutex, portMAX_DELAY);
+    pid_config_t cfg = s_pid;
+    xSemaphoreGive(s_state_mutex);
+    return cfg;
+}
+
+void cal_reset_pid(void)
+{
+    s_pid_reset_requested = true;
+}
+
 void cal_request_abort(void)
 {
     s_abort_requested = true;
@@ -358,8 +576,13 @@ void cal_request_abort(void)
 void cal_emergency_stop(void)
 {
     s_abort_requested = true;
-    cal_set_streaming(false);
-    cal_set_duty_pct(0.0f);
+    xSemaphoreTake(s_state_mutex, portMAX_DELAY);
+    if (s_mode == CAL_MODE_PROD) {
+        s_mode = CAL_MODE_IDLE;
+    }
+    s_streaming = false;
+    apply_duty_locked(0.0f);
+    xSemaphoreGive(s_state_mutex);
 }
 
 void cal_set_abort_poll_cb(cal_abort_poll_fn_t cb)
@@ -387,6 +610,7 @@ hcsr04_sample_t cal_measure_once(void)
 {
     hcsr04_sample_t s = {
         .valid     = false,
+        .err       = HCSR04_ERR_NO_RISE,
         .echo_us   = -1,
         .dist_cm   = -1.0f,
         .height_cm = -1.0f,
@@ -394,10 +618,13 @@ hcsr04_sample_t cal_measure_once(void)
 
     xSemaphoreTake(s_sensor_mutex, portMAX_DELAY);
 
-    /* Ensure ECHO line is idle low before triggering */
+    /* Ensure ECHO line is idle low before triggering (wait out a ~38 ms no-echo pulse) */
     if (gpio_get_level(HCSR04_ECHO_GPIO) != 0) {
-        vTaskDelay(ms_to_ticks_min1(10));
+        for (int w = 0; w < 5 && gpio_get_level(HCSR04_ECHO_GPIO) != 0; w++) {
+            vTaskDelay(ms_to_ticks_min1(10));
+        }
         if (gpio_get_level(HCSR04_ECHO_GPIO) != 0) {
+            s.err = HCSR04_ERR_STUCK_HIGH;
             xSemaphoreGive(s_sensor_mutex);
             goto store_result;
         }
@@ -409,12 +636,12 @@ hcsr04_sample_t cal_measure_once(void)
     s_echo_pulse_us = -1;
     s_echo_waiting = true;
 
-    /* Crisp 10 us trigger pulse */
+    /* Crisp 20 us trigger pulse (gives margin for level-converter pull-up rise time) */
     taskENTER_CRITICAL(&s_trig_spinlock);
     gpio_set_level(HCSR04_TRIG_GPIO, 0);
     esp_rom_delay_us(2);
     gpio_set_level(HCSR04_TRIG_GPIO, 1);
-    esp_rom_delay_us(10);
+    esp_rom_delay_us(20);
     gpio_set_level(HCSR04_TRIG_GPIO, 0);
     taskEXIT_CRITICAL(&s_trig_spinlock);
 
@@ -422,16 +649,26 @@ hcsr04_sample_t cal_measure_once(void)
     uint32_t wait_ms = ((HCSR04_WAIT_HIGH_US + HCSR04_TIMEOUT_US) / 1000U) + 10U;
     BaseType_t got = xSemaphoreTake(s_echo_done_sem, ms_to_ticks_min1(wait_ms));
     s_echo_waiting = false;
+    int64_t rise_us = s_echo_rise_us;
     int64_t pulse_us = s_echo_pulse_us;
 
     xSemaphoreGive(s_sensor_mutex);
 
-    if (got == pdTRUE && pulse_us > 0 && pulse_us <= HCSR04_TIMEOUT_US) {
-        float tube_h = cal_get_tube_height_cm();
-        s.valid     = true;
-        s.echo_us   = pulse_us;
-        s.dist_cm   = (float)pulse_us * HCSR04_CM_PER_US;
-        s.height_cm = tube_h - s.dist_cm;
+    if (got == pdTRUE && pulse_us > 0) {
+        s.echo_us = pulse_us;
+        if (pulse_us <= HCSR04_TIMEOUT_US) {
+            float tube_h = cal_get_tube_height_cm();
+            s.valid     = true;
+            s.err       = HCSR04_OK;
+            s.dist_cm   = (float)pulse_us * HCSR04_CM_PER_US;
+            s.height_cm = tube_h - s.dist_cm;
+        } else {
+            s.err = HCSR04_ERR_OUT_OF_RANGE;
+        }
+    } else if (rise_us > 0) {
+        s.err = HCSR04_ERR_NO_FALL;
+    } else {
+        s.err = HCSR04_ERR_NO_RISE;
     }
 
 store_result:
@@ -460,9 +697,13 @@ hcsr04_stats_t cal_measure_stats(uint32_t num_samples)
     uint32_t valid_n = 0;
     double sum = 0.0;
     double sum_sq = 0.0;
+    hcsr04_err_t last_err = HCSR04_OK;
+    int64_t last_raw_us = -1;
 
     for (uint32_t i = 0; i < num_samples; i++) {
         hcsr04_sample_t s = cal_measure_once();
+        last_err = s.err;
+        last_raw_us = s.echo_us;
         if (s.valid) {
             valid_dists[valid_n++] = s.dist_cm;
             sum += (double)s.dist_cm;
@@ -477,6 +718,8 @@ hcsr04_stats_t cal_measure_stats(uint32_t num_samples)
     hcsr04_stats_t st = {
         .valid_count      = valid_n,
         .total_count      = num_samples,
+        .last_err         = last_err,
+        .last_raw_us      = last_raw_us,
         .dist_mean_cm     = -1.0f,
         .dist_median_cm   = -1.0f,
         .dist_std_cm      = 0.0f,
@@ -521,6 +764,8 @@ cal_status_t cal_get_status(bool refresh_sensor)
     st.sample_period_ms = s_sample_period_ms;
     st.streaming        = s_streaming;
     st.mode             = s_mode;
+    st.pid              = s_pid;
+    st.pid_telem        = s_pid_telem;
     st.last_sample      = s_last_sample;
     st.csv_len          = s_csv_len;
     st.csv_truncated    = s_csv_truncated;
@@ -816,4 +1061,110 @@ bool cal_start_sweep_async(float start_pct, float end_pct, float step_pct, uint3
         return false;
     }
     return true;
+}
+
+/* ============================================================================
+ * Production Mode PID Control Task (Feedforward + Discrete PID)
+ * ============================================================================ */
+
+static void pid_control_task(void *arg)
+{
+    (void)arg;
+
+    bool was_running = false;
+    bool prev_valid = false;
+    float prev_height = 0.0f;
+    float i_term = 0.0f;
+    float filt_dh_dt = 0.0f;
+    int64_t last_us = 0;
+
+    while (true) {
+        if (cal_get_mode() != CAL_MODE_PROD) {
+            if (was_running) {
+                cal_clear_pid_telem();
+            }
+            was_running = false;
+            prev_valid = false;
+            vTaskDelay(ms_to_ticks_min1(50));
+            continue;
+        }
+
+        if (!was_running || s_pid_reset_requested) {
+            s_pid_reset_requested = false;
+            i_term = 0.0f;
+            filt_dh_dt = 0.0f;
+            prev_valid = false;
+            last_us = esp_timer_get_time();
+
+            if (!was_running) {
+                pid_config_t cfg = cal_get_pid_config();
+                float u_ff = cal_interp_duty_for_height(cfg.target_height_cm);
+                cal_set_prod_output(u_ff, 0.0f, u_ff, 0.0f, 0.0f, 0.0f);
+                was_running = true;
+            }
+        }
+
+        TickType_t loop_start = xTaskGetTickCount();
+        hcsr04_sample_t s = cal_measure_once();
+
+        if (cal_get_mode() != CAL_MODE_PROD) {
+            was_running = false;
+            prev_valid = false;
+            continue;
+        }
+
+        int64_t now_us = esp_timer_get_time();
+        float dt_s = (float)(now_us - last_us) * 1e-6f;
+        if (dt_s < 0.005f) {
+            dt_s = 0.005f;
+        } else if (dt_s > 0.5f) {
+            dt_s = 0.5f;
+        }
+        last_us = now_us;
+
+        if (s.valid) {
+            pid_config_t cfg = cal_get_pid_config();
+            float u_ff = cal_interp_duty_for_height(cfg.target_height_cm);
+            float err = cfg.target_height_cm - s.height_cm;
+            float p_term = cfg.kp * err;
+
+            float d_term = 0.0f;
+            if (prev_valid) {
+                float raw_dh_dt = (s.height_cm - prev_height) / dt_s;
+                filt_dh_dt = PID_DERIV_FILTER_ALPHA * raw_dh_dt +
+                             (1.0f - PID_DERIV_FILTER_ALPHA) * filt_dh_dt;
+                d_term = -cfg.kd * filt_dh_dt;
+            }
+            prev_height = s.height_cm;
+            prev_valid = true;
+
+            if (cfg.ki <= 0.0f) {
+                i_term = 0.0f;
+            } else {
+                float u_unsat = u_ff + p_term + i_term + d_term;
+                bool can_integrate = (u_unsat < 100.0f || err < 0.0f) &&
+                                     (u_unsat > 0.0f || err > 0.0f);
+                if (can_integrate) {
+                    i_term += cfg.ki * err * dt_s;
+                    if (i_term > PID_INTEGRAL_LIMIT) {
+                        i_term = PID_INTEGRAL_LIMIT;
+                    } else if (i_term < -PID_INTEGRAL_LIMIT) {
+                        i_term = -PID_INTEGRAL_LIMIT;
+                    }
+                }
+            }
+
+            float u = u_ff + p_term + i_term + d_term;
+            if (u < 0.0f) {
+                u = 0.0f;
+            } else if (u > 100.0f) {
+                u = 100.0f;
+            }
+            cal_set_prod_output(u, err, u_ff, p_term, i_term, d_term);
+        }
+
+        uint32_t ts_ms = cal_get_sample_period_ms();
+        TickType_t period_ticks = ms_to_ticks_min1(ts_ms);
+        vTaskDelayUntil(&loop_start, period_ticks);
+    }
 }

@@ -47,9 +47,21 @@ static bool uart_check_abort(void)
     return false;
 }
 
+static const char *mode_name(cal_mode_t m)
+{
+    switch (m) {
+        case CAL_MODE_PROD:  return "PROD";
+        case CAL_MODE_STEP:  return "STEP";
+        case CAL_MODE_SWEEP: return "SWEEP";
+        default:             return "CAL";
+    }
+}
+
 static void print_help(void)
 {
-    printf("\n=== SAPIEN Tube-Sphere Calibration Interface (HC-SR04 + Web) ===\n");
+    pid_config_t pid = cal_get_pid_config();
+    printf("\n=== SAPIEN Tube-Sphere Controller (HC-SR04 + PID + Web) ===\n");
+    printf("Mode:     %s (starts in PROD; run 'cal' for calibration mode)\n", mode_name(cal_get_mode()));
     printf("Hardware: Fan PWM=GPIO%d (%d Hz, %s) TACH=GPIO%d | HC-SR04 TRIG=GPIO%d ECHO=GPIO%d\n",
            (int)FAN_PWM_GPIO,
            FAN_PWM_FREQ_HZ,
@@ -57,8 +69,8 @@ static void print_help(void)
            (int)FAN_TACH_GPIO,
            (int)HCSR04_TRIG_GPIO,
            (int)HCSR04_ECHO_GPIO);
-    printf("Geometry: tube_height=%.2f cm (height_cm = tube_height - dist_cm)\n",
-           cal_get_tube_height_cm());
+    printf("Geometry: tube_height=%.2f cm | PID: target=%.2f cm, Kp=%.3f, Ki=%.3f, Kd=%.3f\n",
+           cal_get_tube_height_cm(), pid.target_height_cm, pid.kp, pid.ki, pid.kd);
 #if WEB_SERVER_ENABLE
 #if WIFI_USE_STA
     printf("Web UI:   Wi-Fi STA '%s' (IP printed once connected)\n", WIFI_STA_SSID);
@@ -68,7 +80,14 @@ static void print_help(void)
 #endif
 #endif
     printf("\nSerial Commands:\n");
-    printf("  duty <0..100>                              Set PWM duty cycle (%%). Shortcut: just type a number.\n");
+    printf("  prod | mode prod                           Switch to PROD mode (closed-loop PID height control).\n");
+    printf("  cal  | mode cal                            Switch to CAL mode (manual PWM, LUT, step & sweep).\n");
+    printf("  target <cm>                                Set PID target sphere height (0..tube_height cm).\n");
+    printf("  pid [kp ki kd]                             Show or update PID gains.\n");
+    printf("  height <cm>                                In PROD: set PID target. In CAL: open-loop LUT PWM.\n");
+    printf("  duty <0..100>                              [CAL] Set PWM duty cycle (%%).\n");
+    printf("  dist <cm>                                  [CAL] Interpolate & set PWM for sensor distance (cm).\n");
+    printf("  lut                                        Print PWM <-> distance/height calibration matrix.\n");
     printf("  read [samples]                             Take N HC-SR04 pings and print mean/median/std (default: %d).\n",
            DEFAULT_READ_SAMPLES);
     printf("  stream <on|off>                            Toggle live CSV stream (t_ms,duty_pct,rpm,echo_us,dist_cm,height_cm).\n");
@@ -76,24 +95,39 @@ static void print_help(void)
            MIN_SAMPLE_PERIOD_MS, MAX_SAMPLE_PERIOD_MS, cal_get_sample_period_ms());
     printf("  tube <cm>                                  Set sensor-to-bottom distance (current: %.2f cm).\n",
            cal_get_tube_height_cm());
-    printf("  step <duty_pct> <dur_ms> [pre_ms]          Record step response CSV (press 'x' to abort).\n");
-    printf("  sweep <start> <end> <step> [settle_ms]     Sweep PWM and log steady-state height/dist ('x' to abort).\n");
-    printf("  status                                     Show current PWM, HC-SR04 reading, and settings.\n");
-    printf("  stop                                       Immediately set PWM to 0%% and stop streaming.\n");
+    printf("  step <duty_pct> <dur_ms> [pre_ms]          [CAL] Record step response CSV (press 'x' to abort).\n");
+    printf("  sweep <start> <end> <step> [settle_ms]     [CAL] Sweep PWM and log steady-state height ('x' to abort).\n");
+    printf("  status                                     Show mode, PID, PWM, HC-SR04 reading, and settings.\n");
+    printf("  stop                                       Emergency stop: exit PROD, set PWM to 0%%, stop stream.\n");
     printf("  help                                       Show this menu.\n\n");
     fflush(stdout);
+}
+
+static const char *hcsr04_err_str(hcsr04_err_t err)
+{
+    switch (err) {
+        case HCSR04_OK:               return "ok";
+        case HCSR04_ERR_STUCK_HIGH:   return "ECHO_STUCK_HIGH";
+        case HCSR04_ERR_NO_RISE:      return "ECHO_NO_RISE";
+        case HCSR04_ERR_NO_FALL:      return "ECHO_NO_FALL";
+        case HCSR04_ERR_OUT_OF_RANGE: return "ECHO_OUT_OF_RANGE";
+        default:                      return "UNKNOWN";
+    }
 }
 
 static void print_status(void)
 {
     cal_status_t st = cal_get_status(true);
     if (st.last_sample.valid) {
-        printf("# STATUS: duty=%.2f%% | rpm=%.1f | echo=%" PRId64 " us | dist=%.2f cm | height=%.2f cm | tube=%.2f cm | Ts=%" PRIu32 " ms | stream=%s\n",
-               st.duty_pct, st.fan_rpm, st.last_sample.echo_us, st.last_sample.dist_cm, st.last_sample.height_cm,
-               st.tube_height_cm, st.sample_period_ms, st.streaming ? "on" : "off");
+        printf("# STATUS [%s]: duty=%.2f%% | rpm=%.1f | target=%.2f cm | height=%.2f cm (dist=%.2f cm) | PID(%.2f,%.2f,%.2f) | tube=%.1f cm | Ts=%" PRIu32 " ms\n",
+               mode_name(st.mode), st.duty_pct, st.fan_rpm, st.pid.target_height_cm,
+               st.last_sample.height_cm, st.last_sample.dist_cm,
+               st.pid.kp, st.pid.ki, st.pid.kd, st.tube_height_cm, st.sample_period_ms);
     } else {
-        printf("# STATUS: duty=%.2f%% | rpm=%.1f | HC-SR04 TIMEOUT | tube=%.2f cm | Ts=%" PRIu32 " ms | stream=%s\n",
-               st.duty_pct, st.fan_rpm, st.tube_height_cm, st.sample_period_ms, st.streaming ? "on" : "off");
+        printf("# STATUS [%s]: duty=%.2f%% | rpm=%.1f | target=%.2f cm | HC-SR04 TIMEOUT (%s, raw=%" PRId64 " us) | PID(%.2f,%.2f,%.2f) | tube=%.1f cm\n",
+               mode_name(st.mode), st.duty_pct, st.fan_rpm, st.pid.target_height_cm,
+               hcsr04_err_str(st.last_sample.err), st.last_sample.echo_us,
+               st.pid.kp, st.pid.ki, st.pid.kd, st.tube_height_cm);
     }
     fflush(stdout);
 }
@@ -115,12 +149,20 @@ static void handle_command(char *line)
         return;
     }
 
-    /* Shortcut: bare number sets PWM duty cycle directly */
+    /* Shortcut: bare number sets target height in PROD mode, or PWM duty in CAL mode */
     char *endptr = NULL;
     float direct_val = strtof(line, &endptr);
     if (endptr != line && *endptr == '\0') {
-        cal_set_duty_pct(direct_val);
-        printf("# OK: duty=%.2f%%\n", cal_get_duty_pct());
+        if (cal_get_mode() == CAL_MODE_PROD) {
+            if (cal_set_target_height_cm(direct_val)) {
+                printf("# OK [PROD]: target_height=%.2f cm\n", cal_get_target_height_cm());
+            } else {
+                printf("# ERR: target height must be 0..%.2f cm\n", cal_get_tube_height_cm());
+            }
+        } else {
+            cal_set_duty_pct(direct_val);
+            printf("# OK [CAL]: duty=%.2f%%\n", cal_get_duty_pct());
+        }
         fflush(stdout);
         return;
     }
@@ -138,16 +180,126 @@ static void handle_command(char *line)
         print_help();
     } else if (strcmp(cmd, "stop") == 0 || strcmp(cmd, "s") == 0) {
         cal_emergency_stop();
-        printf("# STOPPED: duty=0.00%%\n");
+        printf("# STOPPED: mode=CAL, duty=0.00%%\n");
     } else if (strcmp(cmd, "status") == 0) {
         print_status();
-    } else if (strcmp(cmd, "duty") == 0 || strcmp(cmd, "set") == 0 || strcmp(cmd, "pwm") == 0) {
-        float val = 0.0f;
-        if (sscanf(line, "%*s %f", &val) == 1) {
-            cal_set_duty_pct(val);
-            printf("# OK: duty=%.2f%%\n", cal_get_duty_pct());
+    } else if (strcmp(cmd, "prod") == 0) {
+        if (cal_enter_prod_mode()) {
+            pid_config_t p = cal_get_pid_config();
+            printf("# MODE: PROD (PID active: target=%.2f cm, Kp=%.3f, Ki=%.3f, Kd=%.3f)\n",
+                   p.target_height_cm, p.kp, p.ki, p.kd);
         } else {
-            printf("# USAGE: duty <0..100>\n");
+            printf("# BUSY: abort current step/sweep before switching to PROD mode.\n");
+        }
+    } else if (strcmp(cmd, "cal") == 0 || strcmp(cmd, "calibrate") == 0) {
+        if (cal_enter_cal_mode()) {
+            printf("# MODE: CAL (calibration mode enabled, duty=%.2f%%)\n", cal_get_duty_pct());
+        } else {
+            printf("# BUSY: calibration run already active.\n");
+        }
+    } else if (strcmp(cmd, "mode") == 0) {
+        char arg[16] = {0};
+        if (sscanf(line, "%*s %15s", arg) == 1) {
+            for (size_t i = 0; arg[i]; i++) {
+                arg[i] = (char)tolower((unsigned char)arg[i]);
+            }
+            if (strcmp(arg, "prod") == 0) {
+                if (cal_enter_prod_mode()) {
+                    pid_config_t p = cal_get_pid_config();
+                    printf("# MODE: PROD (PID active: target=%.2f cm, Kp=%.3f, Ki=%.3f, Kd=%.3f)\n",
+                           p.target_height_cm, p.kp, p.ki, p.kd);
+                } else {
+                    printf("# BUSY: abort current step/sweep before switching to PROD mode.\n");
+                }
+            } else if (strcmp(arg, "cal") == 0 || strcmp(arg, "calibration") == 0) {
+                if (cal_enter_cal_mode()) {
+                    printf("# MODE: CAL (calibration mode enabled, duty=%.2f%%)\n", cal_get_duty_pct());
+                } else {
+                    printf("# BUSY: calibration run already active.\n");
+                }
+            } else {
+                printf("# USAGE: mode <prod|cal>\n");
+            }
+        } else {
+            printf("# MODE: %s (use 'mode prod' or 'mode cal')\n", mode_name(cal_get_mode()));
+        }
+    } else if (strcmp(cmd, "target") == 0 || strcmp(cmd, "sp") == 0) {
+        float h = 0.0f;
+        if (sscanf(line, "%*s %f", &h) == 1 && cal_set_target_height_cm(h)) {
+            printf("# OK: target_height=%.2f cm (mode=%s)\n",
+                   cal_get_target_height_cm(), mode_name(cal_get_mode()));
+        } else {
+            printf("# USAGE: target <cm> (0..%.2f)\n", cal_get_tube_height_cm());
+        }
+    } else if (strcmp(cmd, "pid") == 0) {
+        float kp = 0.0f, ki = 0.0f, kd = 0.0f;
+        int parsed = sscanf(line, "%*s %f %f %f", &kp, &ki, &kd);
+        if (parsed == 3 && cal_set_pid_gains(kp, ki, kd)) {
+            pid_config_t p = cal_get_pid_config();
+            printf("# OK: PID Kp=%.3f Ki=%.3f Kd=%.3f (target=%.2f cm)\n",
+                   p.kp, p.ki, p.kd, p.target_height_cm);
+        } else if (parsed <= 0) {
+            pid_config_t p = cal_get_pid_config();
+            printf("# PID: Kp=%.3f Ki=%.3f Kd=%.3f | target=%.2f cm | mode=%s\n",
+                   p.kp, p.ki, p.kd, p.target_height_cm, mode_name(cal_get_mode()));
+        } else {
+            printf("# USAGE: pid <kp> <ki> <kd> (non-negative)\n");
+        }
+    } else if (strcmp(cmd, "duty") == 0 || strcmp(cmd, "set") == 0 || strcmp(cmd, "pwm") == 0) {
+        if (cal_get_mode() == CAL_MODE_PROD) {
+            printf("# In PROD mode: run 'cal' (or 'mode cal') to enable calibration mode first.\n");
+        } else {
+            float val = 0.0f;
+            if (sscanf(line, "%*s %f", &val) == 1) {
+                cal_set_duty_pct(val);
+                printf("# OK: duty=%.2f%%\n", cal_get_duty_pct());
+            } else {
+                printf("# USAGE: duty <0..100>\n");
+            }
+        }
+    } else if (strcmp(cmd, "height") == 0 || strcmp(cmd, "h") == 0) {
+        float target_h = 0.0f;
+        if (sscanf(line, "%*s %f", &target_h) == 1) {
+            if (cal_get_mode() == CAL_MODE_PROD) {
+                if (cal_set_target_height_cm(target_h)) {
+                    printf("# OK [PROD]: target_height=%.2f cm\n", cal_get_target_height_cm());
+                } else {
+                    printf("# ERR: height must be 0..%.2f cm\n", cal_get_tube_height_cm());
+                }
+            } else {
+                float target_d = cal_get_tube_height_cm() - target_h;
+                float duty = cal_interp_duty_for_height(target_h);
+                cal_set_duty_pct(duty);
+                printf("# OK [CAL]: target_height=%.2f cm (dist=%.2f cm) -> duty=%.2f%%\n",
+                       target_h, target_d, cal_get_duty_pct());
+            }
+        } else {
+            printf("# USAGE: height <cm>\n");
+        }
+    } else if (strcmp(cmd, "dist") == 0 || strcmp(cmd, "d") == 0) {
+        if (cal_get_mode() == CAL_MODE_PROD) {
+            printf("# In PROD mode: run 'cal' (or 'mode cal') to enable calibration mode first.\n");
+        } else {
+            float target_d = 0.0f;
+            if (sscanf(line, "%*s %f", &target_d) == 1) {
+                float duty = cal_interp_duty_for_dist(target_d);
+                cal_set_duty_pct(duty);
+                printf("# OK [CAL]: target_dist=%.2f cm (height=%.2f cm) -> duty=%.2f%%\n",
+                       target_d, cal_get_tube_height_cm() - target_d, cal_get_duty_pct());
+            } else {
+                printf("# USAGE: dist <cm>\n");
+            }
+        }
+    } else if (strcmp(cmd, "lut") == 0) {
+        float tube_h = cal_get_tube_height_cm();
+        size_t n = cal_get_lut_size();
+        printf("# Calibration Matrix (%u points, tube_height=%.2f cm):\n", (unsigned)n, tube_h);
+        printf("#   PWM (%%) | Dist (cm) | Height (cm)\n");
+        for (size_t i = 0; i < n; i++) {
+            float p = 0.0f, d = 0.0f;
+            if (cal_get_lut_entry(i, &p, &d)) {
+                printf("#   %6.2f  |   %6.2f  |   %6.2f\n", p, d, tube_h - d);
+            }
         }
     } else if (strcmp(cmd, "tube") == 0) {
         float h = 0.0f;
@@ -167,8 +319,8 @@ static void handle_command(char *line)
                    cal_get_duty_pct(), cal_get_fan_rpm(), st.dist_mean_cm, st.dist_median_cm, st.dist_std_cm,
                    st.height_mean_cm, st.height_median_cm, st.valid_count, st.total_count);
         } else {
-            printf("# HC-SR04 TIMEOUT (0/%" PRIu32 " valid readings) | rpm=%.1f\n",
-                   st.total_count, cal_get_fan_rpm());
+            printf("# HC-SR04 TIMEOUT (0/%" PRIu32 " valid, reason=%s, raw=%" PRId64 " us) | rpm=%.1f\n",
+                   st.total_count, hcsr04_err_str(st.last_err), st.last_raw_us, cal_get_fan_rpm());
         }
     } else if (strcmp(cmd, "stream") == 0) {
         char arg[16] = {0};
@@ -203,27 +355,35 @@ static void handle_command(char *line)
             printf("# USAGE: period <%d..%d>\n", MIN_SAMPLE_PERIOD_MS, MAX_SAMPLE_PERIOD_MS);
         }
     } else if (strcmp(cmd, "step") == 0) {
-        float target = 0.0f;
-        uint32_t dur_ms = 0;
-        uint32_t pre_ms = DEFAULT_STEP_PRE_MS;
-        int parsed = sscanf(line, "%*s %f %" SCNu32 " %" SCNu32, &target, &dur_ms, &pre_ms);
-        if (parsed >= 2 && dur_ms > 0) {
-            if (!cal_run_step_response(target, dur_ms, pre_ms)) {
-                printf("# BUSY: another calibration run is already active.\n");
-            }
+        if (cal_get_mode() == CAL_MODE_PROD) {
+            printf("# In PROD mode: run 'cal' (or 'mode cal') to enable calibration mode first.\n");
         } else {
-            printf("# USAGE: step <target_duty_pct> <duration_ms> [pre_ms]\n");
+            float target = 0.0f;
+            uint32_t dur_ms = 0;
+            uint32_t pre_ms = DEFAULT_STEP_PRE_MS;
+            int parsed = sscanf(line, "%*s %f %" SCNu32 " %" SCNu32, &target, &dur_ms, &pre_ms);
+            if (parsed >= 2 && dur_ms > 0) {
+                if (!cal_run_step_response(target, dur_ms, pre_ms)) {
+                    printf("# BUSY: another calibration run is already active.\n");
+                }
+            } else {
+                printf("# USAGE: step <target_duty_pct> <duration_ms> [pre_ms]\n");
+            }
         }
     } else if (strcmp(cmd, "sweep") == 0) {
-        float start_p = 0.0f, end_p = 0.0f, step_p = 0.0f;
-        uint32_t settle_ms = 2000;
-        int parsed = sscanf(line, "%*s %f %f %f %" SCNu32, &start_p, &end_p, &step_p, &settle_ms);
-        if (parsed >= 3 && step_p != 0.0f) {
-            if (!cal_run_pwm_sweep(start_p, end_p, step_p, settle_ms)) {
-                printf("# BUSY: another calibration run is already active.\n");
-            }
+        if (cal_get_mode() == CAL_MODE_PROD) {
+            printf("# In PROD mode: run 'cal' (or 'mode cal') to enable calibration mode first.\n");
         } else {
-            printf("# USAGE: sweep <start_pct> <end_pct> <step_pct> [settle_ms]\n");
+            float start_p = 0.0f, end_p = 0.0f, step_p = 0.0f;
+            uint32_t settle_ms = 2000;
+            int parsed = sscanf(line, "%*s %f %f %f %" SCNu32, &start_p, &end_p, &step_p, &settle_ms);
+            if (parsed >= 3 && step_p != 0.0f) {
+                if (!cal_run_pwm_sweep(start_p, end_p, step_p, settle_ms)) {
+                    printf("# BUSY: another calibration run is already active.\n");
+                }
+            } else {
+                printf("# USAGE: sweep <start_pct> <end_pct> <step_pct> [settle_ms]\n");
+            }
         }
     } else {
         printf("# UNKNOWN COMMAND: '%s' (type 'help')\n", cmd);
@@ -280,9 +440,10 @@ void app_main(void)
             uint32_t ts_ms = cal_get_sample_period_ms();
             if ((now_us - last_stream_us) >= ((int64_t)ts_ms * 1000LL)) {
                 last_stream_us = now_us;
-                hcsr04_sample_t s = cal_measure_once();
-                float duty = cal_get_duty_pct();
-                float rpm = cal_get_fan_rpm();
+                cal_status_t st = cal_get_status(cal_get_mode() == CAL_MODE_IDLE);
+                hcsr04_sample_t s = st.last_sample;
+                float duty = st.duty_pct;
+                float rpm = st.fan_rpm;
                 if (s.valid) {
                     printf("%.2f,%.2f,%.1f,%" PRId64 ",%.2f,%.2f\n",
                            (double)(now_us - stream_t0_us) / 1000.0,

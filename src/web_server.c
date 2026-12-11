@@ -23,7 +23,7 @@ static const char *TAG = "SAPIEN_WEB";
 static const char INDEX_HTML[] =
 "<!DOCTYPE html><html lang='en'><head><meta charset='utf-8'>"
 "<meta name='viewport' content='width=device-width,initial-scale=1'>"
-"<title>SAPIEN Calibration</title>"
+"<title>SAPIEN Controller</title>"
 "<style>"
 ":root{--bg:#0f172a;--card:#1e293b;--txt:#f1f5f9;--mut:#94a3b8;--acc:#38bdf8;--ok:#22c55e;--err:#ef4444;--bdr:#334155}"
 "*{box-sizing:border-box}body{margin:0;padding:16px;font-family:system-ui,-apple-system,sans-serif;background:var(--bg);color:var(--txt)}"
@@ -40,18 +40,20 @@ static const char INDEX_HTML[] =
 ".row{display:flex;gap:8px;align-items:center;margin-top:8px;flex-wrap:wrap}"
 "button{border:0;border-radius:6px;padding:8px 12px;font-weight:600;cursor:pointer;background:var(--acc);color:#0f172a;font-size:.88rem}"
 "button.sec{background:#334155;color:var(--txt)}button.stop{background:var(--err);color:#fff}"
-"button.ok{background:var(--ok);color:#052e16}button:disabled{opacity:.5;cursor:not-allowed}"
+"button.ok{background:var(--ok);color:#052e16}button:disabled{opacity:.45;cursor:not-allowed}"
 "canvas{width:100%;height:190px;background:#0f172a;border:1px solid var(--bdr);border-radius:8px;display:block}"
-".badge{display:inline-block;padding:2px 8px;border-radius:999px;font-size:.75rem;font-weight:700;background:#334155;color:var(--txt)}"
-".badge.run{background:#f59e0b;color:#1c1917}"
+".badge{display:inline-block;padding:3px 10px;border-radius:999px;font-size:.75rem;font-weight:700;background:#334155;color:var(--txt)}"
+".badge.prod{background:#22c55e;color:#052e16}.badge.run{background:#f59e0b;color:#1c1917}"
 "#msg{margin-top:8px;font-size:.82rem;color:var(--mut);min-height:1.1em}"
 "</style></head><body>"
 "<div style='max-width:1100px;margin:0 auto'>"
 "<div style='display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:12px'>"
-"<div><h1>SAPIEN &mdash; Tube-Sphere Calibration</h1>"
-"<p class='sub'>AVC DE07015B12L (25 kHz PWM) + HC-SR04 Ultrasonic Sensor</p></div>"
+"<div><h1>SAPIEN &mdash; Tube-Sphere Controller</h1>"
+"<p class='sub'>PID Height Control (Prod) + Calibration Suite &bull; AVC 25 kHz PWM + HC-SR04</p></div>"
 "<div class='row' style='margin:0'>"
-"<span id='modeBadge' class='badge'>IDLE</span>"
+"<span id='modeBadge' class='badge prod'>PROD</span>"
+"<button id='btnProd' class='ok' onclick='setMode(\"prod\")'>PROD Mode</button>"
+"<button id='btnCal' class='sec' onclick='setMode(\"cal\")'>CAL Mode</button>"
 "<button class='stop' onclick='emergencyStop()'>STOP (0%)</button>"
 "</div></div></div>"
 "<div class='grid'>"
@@ -63,28 +65,53 @@ static const char INDEX_HTML[] =
 "<div class='m'><div class='k'>Sensor Distance</div><div class='v' id='vDist'>-- cm</div></div>"
 "</div>"
 "<div style='margin-top:10px'><canvas id='chart' width='480' height='190'></canvas></div>"
+"<div style='margin-top:10px'><canvas id='chartPid' width='480' height='190'></canvas></div>"
 "<div id='msg'>Ready.</div></div>"
 
-"<div class='card'><h2>Manual PWM &amp; Parameters</h2>"
+"<div class='card'><h2>Production Mode &mdash; PID Controller</h2>"
+"<label>Target Height (cm): <strong id='lblTarget'>12.0</strong> cm</label>"
+"<input id='rngTarget' type='range' min='0' max='24' step='0.5' value='12' oninput='syncTargetSlider(this.value)' onchange='sendTarget(this.value)'>"
+"<div class='row'>"
+"<input id='inTarget' type='number' min='0' max='300' step='0.5' value='12' style='width:100px'>"
+"<button onclick='sendTarget(inTarget.value)'>Set Target</button>"
+"<button class='sec' onclick='sendTarget(8)'>8 cm</button>"
+"<button class='sec' onclick='sendTarget(12)'>12 cm</button>"
+"<button class='sec' onclick='sendTarget(16)'>16 cm</button>"
+"</div>"
+"<div class='row' style='margin-top:12px'>"
+"<div style='flex:1;min-width:75px'><label>Kp</label><input id='inKp' type='number' min='0' step='0.05' value='0.80'></div>"
+"<div style='flex:1;min-width:75px'><label>Ki</label><input id='inKi' type='number' min='0' step='0.05' value='0.25'></div>"
+"<div style='flex:1;min-width:75px'><label>Kd</label><input id='inKd' type='number' min='0' step='0.05' value='0.15'></div>"
+"</div>"
+"<div class='row'>"
+"<button onclick='applyPid()'>Apply PID Gains</button>"
+"<button class='sec' onclick='resetPid()'>Reset Integral</button>"
+"</div></div>"
+
+"<div class='card'><h2>Calibration &mdash; Manual PWM &amp; Parameters</h2>"
 "<label>PWM Duty Cycle (%): <strong id='lblDuty'>0.0</strong>%</label>"
 "<input id='rngDuty' type='range' min='0' max='100' step='0.5' value='0' oninput='syncDutySlider(this.value)' onchange='sendDuty(this.value)'>"
 "<div class='row'>"
 "<input id='inDuty' type='number' min='0' max='100' step='0.1' value='0' style='width:110px'>"
-"<button onclick='sendDuty(inDuty.value)'>Set PWM</button>"
-"<button class='sec' onclick='sendDuty(0)'>0%</button>"
-"<button class='sec' onclick='sendDuty(30)'>30%</button>"
-"<button class='sec' onclick='sendDuty(50)'>50%</button>"
-"<button class='sec' onclick='sendDuty(70)'>70%</button>"
+"<button class='calOnly' onclick='sendDuty(inDuty.value)'>Set PWM</button>"
+"<button class='sec calOnly' onclick='sendDuty(0)'>0%</button>"
+"<button class='sec calOnly' onclick='sendDuty(80)'>80%</button>"
+"<button class='sec calOnly' onclick='sendDuty(90)'>90%</button>"
+"<button class='sec calOnly' onclick='sendDuty(100)'>100%</button>"
 "</div>"
-"<div class='row' style='margin-top:14px'>"
-"<div style='flex:1;min-width:120px'><label>Tube Height (cm)</label><input id='inTube' type='number' min='5' max='300' step='0.5' value='50'></div>"
+"<div class='row' style='margin-top:10px'>"
+"<input id='inTargetH' type='number' min='0' max='300' step='0.5' value='12' style='width:110px'>"
+"<button class='calOnly' onclick='sendHeightLut(inTargetH.value)'>Open-Loop LUT Height</button>"
+"</div>"
+"<div class='row' style='margin-top:12px'>"
+"<div style='flex:1;min-width:120px'><label>Tube Height (cm)</label><input id='inTube' type='number' min='5' max='300' step='0.5' value='24'></div>"
 "<div style='flex:1;min-width:120px'><label>Sample Period Ts (ms)</label><input id='inPeriod' type='number' min='25' max='2000' step='5' value='50'></div>"
 "</div>"
 "<div class='row'><button onclick='applyParams()'>Apply Parameters</button></div></div>"
 
-"<div class='card'><h2>Step Response (Transfer Function)</h2>"
+"<div class='card'><h2>Step Response (CAL Mode)</h2>"
 "<div class='row'>"
-"<div style='flex:1'><label>Target Duty (%)</label><input id='stTarget' type='number' min='0' max='100' step='0.5' value='55'></div>"
+"<div style='flex:1'><label>Target Duty (%)</label><input id='stTarget' type='number' min='0' max='100' step='0.5' value='90'></div>"
 "<div style='flex:1'><label>Duration (ms)</label><input id='stDur' type='number' min='500' max='60000' step='500' value='6000'></div>"
 "<div style='flex:1'><label>Pre-step (ms)</label><input id='stPre' type='number' min='0' max='5000' step='100' value='500'></div>"
 "</div>"
@@ -94,11 +121,11 @@ static const char INDEX_HTML[] =
 "<a href='/api/last.csv' download='sapien_data.csv'><button class='ok' type='button' id='btnCsv' disabled>Download CSV (0 B)</button></a>"
 "</div></div>"
 
-"<div class='card'><h2>Steady-State PWM Sweep</h2>"
+"<div class='card'><h2>Steady-State PWM Sweep (CAL Mode)</h2>"
 "<div class='row'>"
-"<div style='flex:1'><label>Start (%)</label><input id='swStart' type='number' min='0' max='100' step='1' value='20'></div>"
-"<div style='flex:1'><label>End (%)</label><input id='swEnd' type='number' min='0' max='100' step='1' value='80'></div>"
-"<div style='flex:1'><label>Step (%)</label><input id='swStep' type='number' min='0.5' max='50' step='0.5' value='5'></div>"
+"<div style='flex:1'><label>Start (%)</label><input id='swStart' type='number' min='0' max='100' step='1' value='80'></div>"
+"<div style='flex:1'><label>End (%)</label><input id='swEnd' type='number' min='0' max='100' step='1' value='100'></div>"
+"<div style='flex:1'><label>Step (%)</label><input id='swStep' type='number' min='0.5' max='50' step='0.5' value='2'></div>"
 "<div style='flex:1'><label>Settle (ms)</label><input id='swSettle' type='number' min='200' max='15000' step='100' value='2000'></div>"
 "</div>"
 "<div class='row'>"
@@ -108,24 +135,51 @@ static const char INDEX_HTML[] =
 "</div>"
 
 "<script>"
-"const histH=[],histU=[],MAXP=100;let initDone=false;"
+"const histH=[],histU=[],histSP=[],histE=[],histP=[],histI=[],histD=[],MAXP=100;let initDone=false;"
 "function setMsg(t){document.getElementById('msg').textContent=t;}"
 "function syncDutySlider(v){document.getElementById('lblDuty').textContent=Number(v).toFixed(1);document.getElementById('inDuty').value=v;}"
+"function syncTargetSlider(v){document.getElementById('lblTarget').textContent=Number(v).toFixed(1);document.getElementById('inTarget').value=v;}"
 "async function post(url){const r=await fetch(url,{method:'POST'});const t=await r.text();if(!r.ok)throw new Error(t);return t;}"
-"async function sendDuty(v){try{await post('/api/params?duty='+encodeURIComponent(v));syncDutySlider(v);document.getElementById('rngDuty').value=v;setMsg('PWM set to '+Number(v).toFixed(1)+'%');}catch(e){setMsg('Error: '+e.message);}}"
-"async function applyParams(){try{const t=inTube.value,p=inPeriod.value;await post('/api/params?tube='+encodeURIComponent(t)+'&period='+encodeURIComponent(p));setMsg('Parameters updated (tube='+t+' cm, Ts='+p+' ms)');}catch(e){setMsg('Error: '+e.message);}}"
-"async function emergencyStop(){try{await post('/api/stop');syncDutySlider(0);rngDuty.value=0;setMsg('STOPPED (PWM = 0%)');}catch(e){setMsg('Error: '+e.message);}}"
+"async function setMode(m){try{await post('/api/params?mode='+m);setMsg('Switched to '+m.toUpperCase()+' mode');}catch(e){setMsg('Error: '+e.message);}}"
+"async function sendTarget(v){try{await post('/api/params?target='+encodeURIComponent(v));syncTargetSlider(v);rngTarget.value=v;setMsg('Target height set to '+Number(v).toFixed(1)+' cm');}catch(e){setMsg('Error: '+e.message);}}"
+"async function applyPid(){try{await post('/api/params?kp='+encodeURIComponent(inKp.value)+'&ki='+encodeURIComponent(inKi.value)+'&kd='+encodeURIComponent(inKd.value));setMsg('PID updated: Kp='+inKp.value+', Ki='+inKi.value+', Kd='+inKd.value);}catch(e){setMsg('Error: '+e.message);}}"
+"async function resetPid(){try{await post('/api/params?reset_pid=1');setMsg('PID integral reset');}catch(e){setMsg('Error: '+e.message);}}"
+"async function sendDuty(v){try{await post('/api/params?duty='+encodeURIComponent(v));syncDutySlider(v);rngDuty.value=v;setMsg('PWM set to '+Number(v).toFixed(1)+'%');}catch(e){setMsg('Error: '+e.message);}}"
+"async function sendHeightLut(h){try{const txt=await post('/api/params?height='+encodeURIComponent(h));const d=JSON.parse(txt);syncDutySlider(d.duty_pct.toFixed(1));rngDuty.value=d.duty_pct;setMsg('LUT height '+Number(h).toFixed(1)+' cm -> PWM '+d.duty_pct.toFixed(2)+'%');}catch(e){setMsg('Error: '+e.message);}}"
+"async function applyParams(){try{const t=inTube.value,p=inPeriod.value;await post('/api/params?tube='+encodeURIComponent(t)+'&period='+encodeURIComponent(p));rngTarget.max=t;setMsg('Parameters updated (tube='+t+' cm, Ts='+p+' ms)');}catch(e){setMsg('Error: '+e.message);}}"
+"async function emergencyStop(){try{await post('/api/stop');syncDutySlider(0);rngDuty.value=0;setMsg('STOPPED (CAL mode, PWM = 0%)');}catch(e){setMsg('Error: '+e.message);}}"
 "async function runStep(){try{await post('/api/step?target='+stTarget.value+'&dur='+stDur.value+'&pre='+stPre.value);setMsg('Step response running...');}catch(e){setMsg('Error: '+e.message);}}"
 "async function runSweep(){try{await post('/api/sweep?start='+swStart.value+'&end='+swEnd.value+'&step='+swStep.value+'&settle='+swSettle.value);setMsg('PWM sweep running...');}catch(e){setMsg('Error: '+e.message);}}"
-"function drawChart(tubeH){"
+"function drawChart(tubeH,showSp){"
 "const c=document.getElementById('chart'),ctx=c.getContext('2d'),w=c.width,h=c.height;"
 "ctx.clearRect(0,0,w,h);ctx.strokeStyle='#1e293b';ctx.lineWidth=1;"
 "for(let i=1;i<4;i++){const y=h*i/4;ctx.beginPath();ctx.moveTo(0,y);ctx.lineTo(w,y);ctx.stroke();}"
-"const plot=(arr,maxV,col)=>{ctx.strokeStyle=col;ctx.lineWidth=2;ctx.beginPath();let st=false;"
-"for(let i=0;i<arr.length;i++){const v=arr[i];if(v===null){st=false;continue;}const x=w*(i/(MAXP-1));const y=h-Math.max(0,Math.min(1,v/maxV))*h;if(!st){ctx.moveTo(x,y);st=true;}else ctx.lineTo(x,y);}ctx.stroke();};"
-"plot(histU,100,'#f59e0b');plot(histH,Math.max(10,tubeH),'#38bdf8');"
+"const plot=(arr,maxV,col,dash)=>{ctx.strokeStyle=col;ctx.lineWidth=2;ctx.setLineDash(dash||[]);ctx.beginPath();let st=false;"
+"for(let i=0;i<arr.length;i++){const v=arr[i];if(v===null){st=false;continue;}const x=w*(i/(MAXP-1));const y=h-Math.max(0,Math.min(1,v/maxV))*h;if(!st){ctx.moveTo(x,y);st=true;}else ctx.lineTo(x,y);}ctx.stroke();ctx.setLineDash([]);};"
+"plot(histU,100,'#f59e0b');if(showSp)plot(histSP,Math.max(10,tubeH),'#22c55e',[5,4]);plot(histH,Math.max(10,tubeH),'#38bdf8');"
 "ctx.fillStyle='#38bdf8';ctx.font='11px sans-serif';ctx.fillText('Height (cm)',8,14);"
-"ctx.fillStyle='#f59e0b';ctx.fillText('PWM (%)',88,14);"
+"ctx.fillStyle='#f59e0b';ctx.fillText('PWM (%)',84,14);"
+"if(showSp){ctx.fillStyle='#22c55e';ctx.fillText('Target (cm)',148,14);}"
+"}"
+"function drawPidChart(){"
+"const c=document.getElementById('chartPid'),ctx=c.getContext('2d'),w=c.width,h=c.height;"
+"ctx.clearRect(0,0,w,h);"
+"let maxA=10;"
+"for(const arr of [histE,histP,histI,histD]){for(const v of arr){if(v!==null&&Math.abs(v)>maxA)maxA=Math.abs(v);}}"
+"maxA=Math.ceil(maxA/5)*5;"
+"ctx.strokeStyle='#1e293b';ctx.lineWidth=1;"
+"for(let i=1;i<4;i++){const y=h*i/4;ctx.beginPath();ctx.moveTo(0,y);ctx.lineTo(w,y);ctx.stroke();}"
+"ctx.strokeStyle='#475569';ctx.setLineDash([4,4]);ctx.beginPath();ctx.moveTo(0,h/2);ctx.lineTo(w,h/2);ctx.stroke();ctx.setLineDash([]);"
+"const plotS=(arr,col)=>{ctx.strokeStyle=col;ctx.lineWidth=1.8;ctx.beginPath();let st=false;"
+"for(let i=0;i<arr.length;i++){const v=arr[i];if(v===null){st=false;continue;}const x=w*(i/(MAXP-1));const y=h/2-Math.max(-1,Math.min(1,v/maxA))*(h/2-18);if(!st){ctx.moveTo(x,y);st=true;}else ctx.lineTo(x,y);}ctx.stroke();};"
+"plotS(histE,'#f43f5e');plotS(histP,'#38bdf8');plotS(histI,'#22c55e');plotS(histD,'#c084fc');"
+"const lv=a=>a.length&&a[a.length-1]!==null?a[a.length-1].toFixed(2):'--';"
+"ctx.font='11px sans-serif';"
+"ctx.fillStyle='#f43f5e';ctx.fillText('Err '+lv(histE)+'cm',8,14);"
+"ctx.fillStyle='#38bdf8';ctx.fillText('P '+lv(histP),98,14);"
+"ctx.fillStyle='#22c55e';ctx.fillText('I '+lv(histI),165,14);"
+"ctx.fillStyle='#c084fc';ctx.fillText('D '+lv(histD),232,14);"
+"ctx.fillStyle='#64748b';ctx.textAlign='right';ctx.fillText('+'+maxA,w-6,14);ctx.fillText('0',w-6,h/2-3);ctx.fillText('-'+maxA,w-6,h-5);ctx.textAlign='left';"
 "}"
 "async function poll(){"
 "try{const r=await fetch('/api/status');const d=await r.json();"
@@ -133,13 +187,18 @@ static const char INDEX_HTML[] =
 "vRpm.textContent=Math.round(d.rpm)+' RPM';"
 "vHeight.textContent=d.valid?(d.height_cm.toFixed(2)+' cm'):'TIMEOUT';"
 "vDist.textContent=d.valid?(d.dist_cm.toFixed(2)+' cm'):'TIMEOUT';"
-"modeBadge.textContent=d.mode;modeBadge.className='badge'+(d.mode!=='IDLE'?' run':'');"
-"btnStep.disabled=(d.mode!=='IDLE');btnSweep.disabled=(d.mode!=='IDLE');"
+"modeBadge.textContent=d.mode;"
+"modeBadge.className='badge'+(d.mode==='PROD'?' prod':(d.mode!=='CAL'?' run':''));"
+"const isCal=(d.mode==='CAL');"
+"btnStep.disabled=!isCal;btnSweep.disabled=!isCal;rngDuty.disabled=!isCal;"
+"document.querySelectorAll('.calOnly').forEach(b=>b.disabled=!isCal);"
 "btnCsv.disabled=(d.csv_len===0);btnCsv.textContent='Download CSV ('+d.csv_len+' B)';"
-"if(!initDone){inTube.value=d.tube_height_cm;inPeriod.value=d.sample_period_ms;syncDutySlider(d.duty_pct);rngDuty.value=d.duty_pct;initDone=true;}"
-"histH.push(d.valid?d.height_cm:null);histU.push(d.duty_pct);"
-"if(histH.length>MAXP){histH.shift();histU.shift();}"
-"drawChart(d.tube_height_cm);"
+"if(!initDone){inTube.value=d.tube_height_cm;rngTarget.max=d.tube_height_cm;inPeriod.value=d.sample_period_ms;syncDutySlider(d.duty_pct.toFixed(1));rngDuty.value=d.duty_pct;syncTargetSlider(d.target_cm.toFixed(1));rngTarget.value=d.target_cm;inKp.value=d.kp;inKi.value=d.ki;inKd.value=d.kd;initDone=true;}"
+"histH.push(d.valid?d.height_cm:null);histU.push(d.duty_pct);histSP.push(d.mode==='PROD'?d.target_cm:null);"
+"const inP=(d.mode==='PROD');"
+"histE.push(inP?d.err_cm:null);histP.push(inP?d.p_term:null);histI.push(inP?d.i_term:null);histD.push(inP?d.d_term:null);"
+"if(histH.length>MAXP){histH.shift();histU.shift();histSP.shift();histE.shift();histP.shift();histI.shift();histD.shift();}"
+"drawChart(d.tube_height_cm,inP);drawPidChart();"
 "}catch(e){}"
 "setTimeout(poll,200);}"
 "poll();"
@@ -152,9 +211,10 @@ static const char INDEX_HTML[] =
 static const char *mode_to_str(cal_mode_t m)
 {
     switch (m) {
+        case CAL_MODE_PROD:  return "PROD";
         case CAL_MODE_STEP:  return "STEP";
         case CAL_MODE_SWEEP: return "SWEEP";
-        default:             return "IDLE";
+        default:             return "CAL";
     }
 }
 
@@ -195,11 +255,13 @@ static esp_err_t handle_index(httpd_req_t *req)
 static esp_err_t handle_api_status(httpd_req_t *req)
 {
     cal_status_t st = cal_get_status(true);
-    char json[360];
+    char json[560];
     int len = snprintf(
         json, sizeof(json),
         "{\"duty_pct\":%.2f,\"rpm\":%.1f,\"tube_height_cm\":%.2f,\"sample_period_ms\":%" PRIu32
-        ",\"streaming\":%s,\"mode\":\"%s\",\"valid\":%s,\"echo_us\":%" PRId64
+        ",\"streaming\":%s,\"mode\":\"%s\",\"target_cm\":%.2f,\"kp\":%.4f,\"ki\":%.4f,\"kd\":%.4f"
+        ",\"err_cm\":%.2f,\"ff_term\":%.2f,\"p_term\":%.2f,\"i_term\":%.2f,\"d_term\":%.2f"
+        ",\"valid\":%s,\"echo_us\":%" PRId64
         ",\"dist_cm\":%.2f,\"height_cm\":%.2f,\"csv_len\":%u,\"csv_truncated\":%s}",
         st.duty_pct,
         st.fan_rpm,
@@ -207,6 +269,15 @@ static esp_err_t handle_api_status(httpd_req_t *req)
         st.sample_period_ms,
         st.streaming ? "true" : "false",
         mode_to_str(st.mode),
+        st.pid.target_height_cm,
+        st.pid.kp,
+        st.pid.ki,
+        st.pid.kd,
+        st.pid_telem.error_cm,
+        st.pid_telem.ff_term,
+        st.pid_telem.p_term,
+        st.pid_telem.i_term,
+        st.pid_telem.d_term,
         st.last_sample.valid ? "true" : "false",
         st.last_sample.echo_us,
         st.last_sample.dist_cm,
@@ -221,18 +292,87 @@ static esp_err_t handle_api_status(httpd_req_t *req)
 
 static esp_err_t handle_api_params(httpd_req_t *req)
 {
-    char query[192] = {0};
+    char query[256] = {0};
     if (httpd_req_get_url_query_str(req, query, sizeof(query)) != ESP_OK) {
         httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Missing query parameters");
         return ESP_OK;
     }
 
+    char sval[16] = {0};
     float fval = 0.0f;
     uint32_t uval = 0;
     bool updated = false;
 
+    if (httpd_query_key_value(query, "mode", sval, sizeof(sval)) == ESP_OK) {
+        if (strcmp(sval, "prod") == 0) {
+            if (!cal_enter_prod_mode()) {
+                httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Busy: abort step/sweep first");
+                return ESP_OK;
+            }
+            updated = true;
+        } else if (strcmp(sval, "cal") == 0) {
+            if (!cal_enter_cal_mode()) {
+                httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Busy: calibration run active");
+                return ESP_OK;
+            }
+            updated = true;
+        } else {
+            httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid mode (prod|cal)");
+            return ESP_OK;
+        }
+    }
+
+    if (query_get_float(query, "target", &fval)) {
+        if (!cal_set_target_height_cm(fval)) {
+            httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid target height (0..tube_height)");
+            return ESP_OK;
+        }
+        updated = true;
+    }
+
+    pid_config_t pid = cal_get_pid_config();
+    bool pid_changed = false;
+    if (query_get_float(query, "kp", &fval)) { pid.kp = fval; pid_changed = true; }
+    if (query_get_float(query, "ki", &fval)) { pid.ki = fval; pid_changed = true; }
+    if (query_get_float(query, "kd", &fval)) { pid.kd = fval; pid_changed = true; }
+    if (pid_changed) {
+        if (!cal_set_pid_gains(pid.kp, pid.ki, pid.kd)) {
+            httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid PID gains (must be >= 0)");
+            return ESP_OK;
+        }
+        updated = true;
+    }
+
+    if (query_get_u32(query, "reset_pid", &uval) && uval != 0U) {
+        cal_reset_pid();
+        updated = true;
+    }
+
     if (query_get_float(query, "duty", &fval)) {
+        if (cal_get_mode() == CAL_MODE_PROD) {
+            httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Switch to CAL mode for manual PWM");
+            return ESP_OK;
+        }
         cal_set_duty_pct(fval);
+        updated = true;
+    }
+    if (query_get_float(query, "height", &fval)) {
+        if (cal_get_mode() == CAL_MODE_PROD) {
+            if (!cal_set_target_height_cm(fval)) {
+                httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid target height");
+                return ESP_OK;
+            }
+        } else {
+            cal_set_duty_pct(cal_interp_duty_for_height(fval));
+        }
+        updated = true;
+    }
+    if (query_get_float(query, "dist", &fval)) {
+        if (cal_get_mode() == CAL_MODE_PROD) {
+            httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Switch to CAL mode for open-loop dist");
+            return ESP_OK;
+        }
+        cal_set_duty_pct(cal_interp_duty_for_dist(fval));
         updated = true;
     }
     if (query_get_float(query, "tube", &fval)) {
