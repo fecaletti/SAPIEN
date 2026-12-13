@@ -68,6 +68,8 @@ static hcsr04_sample_t s_last_sample = {
     .dist_cm   = -1.0f,
     .height_cm = -1.0f,
 };
+static int64_t s_last_meas_us = 0;
+static float s_meas_period_ema_s = 0.0f;
 
 static char s_csv_buf[WEB_CSV_BUF_SIZE];
 static size_t s_csv_len = 0;
@@ -672,9 +674,23 @@ hcsr04_sample_t cal_measure_once(void)
     }
 
 store_result:
-    xSemaphoreTake(s_state_mutex, portMAX_DELAY);
-    s_last_sample = s;
-    xSemaphoreGive(s_state_mutex);
+    {
+        int64_t meas_now_us = esp_timer_get_time();
+        xSemaphoreTake(s_state_mutex, portMAX_DELAY);
+        s_last_sample = s;
+        if (s_last_meas_us > 0) {
+            float dt_s = (float)(meas_now_us - s_last_meas_us) * 1e-6f;
+            if (dt_s > 0.001f && dt_s < 2.0f) {
+                s_meas_period_ema_s = (s_meas_period_ema_s <= 0.0f)
+                                          ? dt_s
+                                          : (0.2f * dt_s + 0.8f * s_meas_period_ema_s);
+            } else if (dt_s >= 2.0f) {
+                s_meas_period_ema_s = 0.0f;
+            }
+        }
+        s_last_meas_us = meas_now_us;
+        xSemaphoreGive(s_state_mutex);
+    }
     return s;
 }
 
@@ -757,9 +773,15 @@ cal_status_t cal_get_status(bool refresh_sensor)
 
     cal_status_t st;
     float rpm = cal_get_fan_rpm();
+    int64_t now_us = esp_timer_get_time();
     xSemaphoreTake(s_state_mutex, portMAX_DELAY);
     st.duty_pct         = s_duty_pct;
     st.fan_rpm          = rpm;
+    if (s_last_meas_us > 0 && (now_us - s_last_meas_us) < 2000000LL && s_meas_period_ema_s > 0.0f) {
+        st.actual_fs_hz = 1.0f / s_meas_period_ema_s;
+    } else {
+        st.actual_fs_hz = 0.0f;
+    }
     st.tube_height_cm   = s_tube_height_cm;
     st.sample_period_ms = s_sample_period_ms;
     st.streaming        = s_streaming;
@@ -1064,7 +1086,8 @@ bool cal_start_sweep_async(float start_pct, float end_pct, float step_pct, uint3
 }
 
 /* ============================================================================
- * Production Mode PID Control Task (Feedforward + Discrete PID)
+ * Production Mode PID Control Task (Feedforward + Tustin Discrete PID)
+ * C(s) = Kp + Ki/s + Kd*N*s/(s + N), discretized via bilinear (Tustin) transform
  * ============================================================================ */
 
 static void pid_control_task(void *arg)
@@ -1073,9 +1096,9 @@ static void pid_control_task(void *arg)
 
     bool was_running = false;
     bool prev_valid = false;
-    float prev_height = 0.0f;
+    float prev_err = 0.0f;
     float i_term = 0.0f;
-    float filt_dh_dt = 0.0f;
+    float d_term = 0.0f;
     int64_t last_us = 0;
 
     while (true) {
@@ -1092,7 +1115,8 @@ static void pid_control_task(void *arg)
         if (!was_running || s_pid_reset_requested) {
             s_pid_reset_requested = false;
             i_term = 0.0f;
-            filt_dh_dt = 0.0f;
+            d_term = 0.0f;
+            prev_err = 0.0f;
             prev_valid = false;
             last_us = esp_timer_get_time();
 
@@ -1128,24 +1152,30 @@ static void pid_control_task(void *arg)
             float err = cfg.target_height_cm - s.height_cm;
             float p_term = cfg.kp * err;
 
-            float d_term = 0.0f;
-            if (prev_valid) {
-                float raw_dh_dt = (s.height_cm - prev_height) / dt_s;
-                filt_dh_dt = PID_DERIV_FILTER_ALPHA * raw_dh_dt +
-                             (1.0f - PID_DERIV_FILTER_ALPHA) * filt_dh_dt;
-                d_term = -cfg.kd * filt_dh_dt;
+            /* Derivative branch: Tustin discretization of Kd*N*s/(s + N) */
+            if (cfg.kd <= 0.0f) {
+                d_term = 0.0f;
+            } else if (prev_valid) {
+                float denom = 2.0f + PID_DERIV_FILTER_N * dt_s;
+                float a_d = (2.0f - PID_DERIV_FILTER_N * dt_s) / denom;
+                float b_d = (2.0f * cfg.kd * PID_DERIV_FILTER_N) / denom;
+                d_term = a_d * d_term + b_d * (err - prev_err);
+            } else {
+                d_term = 0.0f;
             }
-            prev_height = s.height_cm;
-            prev_valid = true;
 
+            /* Integral branch: Tustin (trapezoidal) with conditional anti-windup */
             if (cfg.ki <= 0.0f) {
                 i_term = 0.0f;
             } else {
-                float u_unsat = u_ff + p_term + i_term + d_term;
+                float i_delta = prev_valid
+                                    ? (0.5f * cfg.ki * dt_s * (err + prev_err))
+                                    : (cfg.ki * dt_s * err);
+                float u_unsat = u_ff + p_term + i_term + i_delta + d_term;
                 bool can_integrate = (u_unsat < 100.0f || err < 0.0f) &&
                                      (u_unsat > 0.0f || err > 0.0f);
                 if (can_integrate) {
-                    i_term += cfg.ki * err * dt_s;
+                    i_term += i_delta;
                     if (i_term > PID_INTEGRAL_LIMIT) {
                         i_term = PID_INTEGRAL_LIMIT;
                     } else if (i_term < -PID_INTEGRAL_LIMIT) {
@@ -1153,6 +1183,9 @@ static void pid_control_task(void *arg)
                     }
                 }
             }
+
+            prev_err = err;
+            prev_valid = true;
 
             float u = u_ff + p_term + i_term + d_term;
             if (u < 0.0f) {

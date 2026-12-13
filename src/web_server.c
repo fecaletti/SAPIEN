@@ -63,6 +63,7 @@ static const char INDEX_HTML[] =
 "<div class='m'><div class='k'>Fan Speed</div><div class='v' id='vRpm'>0 RPM</div></div>"
 "<div class='m'><div class='k'>Sphere Height</div><div class='v' id='vHeight'>-- cm</div></div>"
 "<div class='m'><div class='k'>Sensor Distance</div><div class='v' id='vDist'>-- cm</div></div>"
+"<div class='m' style='grid-column:1/-1'><div class='k'>Real Sampling Frequency</div><div class='v' id='vFs'>-- Hz</div></div>"
 "</div>"
 "<div style='margin-top:10px'><canvas id='chart' width='480' height='190'></canvas></div>"
 "<div style='margin-top:10px'><canvas id='chartPid' width='480' height='190'></canvas></div>"
@@ -79,9 +80,9 @@ static const char INDEX_HTML[] =
 "<button class='sec' onclick='sendTarget(16)'>16 cm</button>"
 "</div>"
 "<div class='row' style='margin-top:12px'>"
-"<div style='flex:1;min-width:75px'><label>Kp</label><input id='inKp' type='number' min='0' step='0.05' value='0.80'></div>"
-"<div style='flex:1;min-width:75px'><label>Ki</label><input id='inKi' type='number' min='0' step='0.05' value='0.25'></div>"
-"<div style='flex:1;min-width:75px'><label>Kd</label><input id='inKd' type='number' min='0' step='0.05' value='0.15'></div>"
+"<div style='flex:1;min-width:75px'><label>Kp</label><input id='inKp' type='number' min='0' step='0.05' value='2.45'></div>"
+"<div style='flex:1;min-width:75px'><label>Ki</label><input id='inKi' type='number' min='0' step='0.05' value='2.60'></div>"
+"<div style='flex:1;min-width:75px'><label>Kd</label><input id='inKd' type='number' min='0' step='0.05' value='0.81'></div>"
 "</div>"
 "<div class='row'>"
 "<button onclick='applyPid()'>Apply PID Gains</button>"
@@ -187,6 +188,7 @@ static const char INDEX_HTML[] =
 "vRpm.textContent=Math.round(d.rpm)+' RPM';"
 "vHeight.textContent=d.valid?(d.height_cm.toFixed(2)+' cm'):'TIMEOUT';"
 "vDist.textContent=d.valid?(d.dist_cm.toFixed(2)+' cm'):'TIMEOUT';"
+"vFs.textContent=d.fs_hz.toFixed(1)+' Hz (cfg '+(1000/d.sample_period_ms).toFixed(1)+' Hz)';"
 "modeBadge.textContent=d.mode;"
 "modeBadge.className='badge'+(d.mode==='PROD'?' prod':(d.mode!=='CAL'?' run':''));"
 "const isCal=(d.mode==='CAL');"
@@ -258,13 +260,14 @@ static esp_err_t handle_api_status(httpd_req_t *req)
     char json[560];
     int len = snprintf(
         json, sizeof(json),
-        "{\"duty_pct\":%.2f,\"rpm\":%.1f,\"tube_height_cm\":%.2f,\"sample_period_ms\":%" PRIu32
+        "{\"duty_pct\":%.2f,\"rpm\":%.1f,\"fs_hz\":%.1f,\"tube_height_cm\":%.2f,\"sample_period_ms\":%" PRIu32
         ",\"streaming\":%s,\"mode\":\"%s\",\"target_cm\":%.2f,\"kp\":%.4f,\"ki\":%.4f,\"kd\":%.4f"
         ",\"err_cm\":%.2f,\"ff_term\":%.2f,\"p_term\":%.2f,\"i_term\":%.2f,\"d_term\":%.2f"
         ",\"valid\":%s,\"echo_us\":%" PRId64
         ",\"dist_cm\":%.2f,\"height_cm\":%.2f,\"csv_len\":%u,\"csv_truncated\":%s}",
         st.duty_pct,
         st.fan_rpm,
+        st.actual_fs_hz,
         st.tube_height_cm,
         st.sample_period_ms,
         st.streaming ? "true" : "false",

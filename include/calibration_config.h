@@ -56,13 +56,15 @@
  */
 #define DEFAULT_TUBE_HEIGHT_CM      24.0f
 
-/* Default Production Mode PID Controller Settings */
+/* Default Production Mode PID Controller Settings (Tustin discretization, Ts = 50 ms)
+ * Matches C(s) = Kp + Ki/s + Kd*N*s/(s + N) -> C(z) Eq. (4) with N = 5.0 rad/s (tau_f = 0.2 s)
+ */
 #define DEFAULT_TARGET_HEIGHT_CM    12.0f   /* Mid-tube target height (cm) */
-#define DEFAULT_PID_KP              0.80f   /* Proportional gain (% duty / cm) */
-#define DEFAULT_PID_KI              0.25f   /* Integral gain (% duty / (cm*s)) */
-#define DEFAULT_PID_KD              0.15f   /* Derivative gain (% duty * s / cm) */
-#define PID_INTEGRAL_LIMIT          30.0f   /* Anti-windup clamp on I term (% duty) */
-#define PID_DERIV_FILTER_ALPHA      0.30f   /* Low-pass filter on d(height)/dt (0..1) */
+#define DEFAULT_PID_KP              2.45f   /* Proportional gain (% duty / cm) */
+#define DEFAULT_PID_KI              2.60f   /* Integral gain (% duty / (cm*s)) */
+#define DEFAULT_PID_KD              0.81f   /* Derivative gain (% duty * s / cm) */
+#define PID_DERIV_FILTER_N          5.0f    /* Derivative LPF pole N (rad/s), p = 0.778 at 50 ms */
+#define PID_INTEGRAL_LIMIT          40.0f   /* Anti-windup clamp on I term (% duty) */
 
 #define DEFAULT_SAMPLE_PERIOD_MS    50      /* 20 Hz sampling (safe for HC-SR04 echoes) */
 #define MIN_SAMPLE_PERIOD_MS        25

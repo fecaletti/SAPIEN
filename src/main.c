@@ -119,13 +119,13 @@ static void print_status(void)
 {
     cal_status_t st = cal_get_status(true);
     if (st.last_sample.valid) {
-        printf("# STATUS [%s]: duty=%.2f%% | rpm=%.1f | target=%.2f cm | height=%.2f cm (dist=%.2f cm) | PID(%.2f,%.2f,%.2f) | tube=%.1f cm | Ts=%" PRIu32 " ms\n",
-               mode_name(st.mode), st.duty_pct, st.fan_rpm, st.pid.target_height_cm,
+        printf("# STATUS [%s]: duty=%.2f%% | rpm=%.1f | Fs=%.1f Hz | target=%.2f cm | height=%.2f cm (dist=%.2f cm) | PID(%.2f,%.2f,%.2f) | tube=%.1f cm | Ts=%" PRIu32 " ms\n",
+               mode_name(st.mode), st.duty_pct, st.fan_rpm, st.actual_fs_hz, st.pid.target_height_cm,
                st.last_sample.height_cm, st.last_sample.dist_cm,
                st.pid.kp, st.pid.ki, st.pid.kd, st.tube_height_cm, st.sample_period_ms);
     } else {
-        printf("# STATUS [%s]: duty=%.2f%% | rpm=%.1f | target=%.2f cm | HC-SR04 TIMEOUT (%s, raw=%" PRId64 " us) | PID(%.2f,%.2f,%.2f) | tube=%.1f cm\n",
-               mode_name(st.mode), st.duty_pct, st.fan_rpm, st.pid.target_height_cm,
+        printf("# STATUS [%s]: duty=%.2f%% | rpm=%.1f | Fs=%.1f Hz | target=%.2f cm | HC-SR04 TIMEOUT (%s, raw=%" PRId64 " us) | PID(%.2f,%.2f,%.2f) | tube=%.1f cm\n",
+               mode_name(st.mode), st.duty_pct, st.fan_rpm, st.actual_fs_hz, st.pid.target_height_cm,
                hcsr04_err_str(st.last_sample.err), st.last_sample.echo_us,
                st.pid.kp, st.pid.ki, st.pid.kd, st.tube_height_cm);
     }

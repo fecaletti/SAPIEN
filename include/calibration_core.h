@@ -58,6 +58,7 @@ typedef struct {
 typedef struct {
     float duty_pct;
     float fan_rpm;
+    float actual_fs_hz;
     float tube_height_cm;
     uint32_t sample_period_ms;
     bool streaming;
